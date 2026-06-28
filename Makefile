@@ -105,6 +105,7 @@ test: test-remote-ssh_config-default
 test: test-remote-ssh_config-port_1111
 test: test-remote-ssh_config-port_overwrite
 test: test-remote-ssh_crazy-source-pathname-chars
+test: test-local-prune
 
 test-local-default-abs-noslash-noslash:
 	./tests/01-run-local-default-abs-noslash-noslash.sh
@@ -180,6 +181,9 @@ test-remote-ssh_config-port_overwrite:
 
 test-remote-ssh_crazy-source-pathname-chars:
 	./tests/13-run-remote-crazy-source-pathname-chars.sh
+
+test-local-prune:
+	./tests/20-run-local-prune.sh
 
 
 # -------------------------------------------------------------------------------------------------
