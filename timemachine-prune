@@ -1,0 +1,167 @@
+#!/bin/sh -eu
+#
+# Retention/prune companion for linux-timemachine.
+# Keeps the newest N backup snapshots and removes older ones.
+#
+# Because timemachine creates hardlinked snapshots (--link-dest), removing an
+# old snapshot directory only frees the disk blocks of files unique to it;
+# files still shared with surviving snapshots are kept via their hardlinks.
+export PATH=/bin:/usr/bin
+
+MY_NAME="timemachine-prune"
+
+# Defaults
+VERBOSE=
+PORT=
+KEY=
+KEEP=
+FORCE=                 # empty = dry-run, "yes" = actually delete
+SSH_ARGS="-oStrictHostKeyChecking=no -oLogLevel=QUIET -q"
+
+# Only directories matching timemachine's snapshot name are ever considered.
+# Format produced by timemachine: date '+%Y-%m-%d__%H-%M-%S'
+SNAPSHOT_GLOB='????-??-??__??-??-??'
+
+print_usage() {
+	echo "Usage: ${MY_NAME} [-vfp:i:] -k <keep> <dest>"
+	echo
+	echo "Keep the newest <keep> timemachine snapshots in <dest> and delete the rest."
+	echo
+	echo "<dest> uses the same form as timemachine's destination:"
+	echo "  /local/path"
+	echo "  <host>:/path"
+	echo "  <user>@<host>:/path"
+	echo "  <ssh-alias>:/path"
+	echo
+	echo "Options:"
+	echo "  -k, --keep <n>    Number of newest snapshots to keep (required, >= 1)."
+	echo "  -f, --force       Actually delete. Without it, runs a DRY RUN only."
+	echo "  -p, --port <n>    Alternative SSH port for remote destinations."
+	echo "  -i, --identity    Path to SSH key."
+	echo "  -v, --verbose     Be verbose."
+	echo "  -h, --help        Show this help."
+	echo
+	echo "Examples:"
+	echo "  Dry-run, keep newest 30 on a remote NAS:"
+	echo "      ${MY_NAME} -k 30 nas:/volume1/backups/home"
+	echo "  Same but actually delete:"
+	echo "      ${MY_NAME} -k 30 -f nas:/volume1/backups/home"
+}
+
+logmsg() {
+	if [ -n "${VERBOSE}" ]; then
+		echo "$(date +'%Y-%m-%d %H:%M:%S') ${MY_NAME}: [INFO]  ${*}"
+	fi
+}
+
+logerr() {
+	echo "$(date +'%Y-%m-%d %H:%M:%S') ${MY_NAME}: [ERROR] ${*}" >&2
+}
+
+###
+### POSIX path escape (single-quote safe), same approach as timemachine
+###
+escape_path() {
+	for var in "${@}"; do
+		printf "'%s' " "$(printf %s "${var}" | sed "s/'/'\\\\''/g")"
+	done | sed 's/ $//'
+}
+
+is_remote() {
+	echo "${1}" | grep -E '.+:.+' >/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# Parse args
+# ---------------------------------------------------------------------------
+while test "${#}" -gt 0; do
+	case "${1}" in
+		-h | --help)     print_usage; exit ;;
+		-v | --verbose)  VERBOSE="yes"; shift ;;
+		-f | --force)    FORCE="yes"; shift ;;
+		-k | --keep)
+			[ -z "${2:-}" ] && { logerr "${1} requires an argument"; exit 2; }
+			shift; KEEP="${1}"; shift ;;
+		-p | --port)
+			[ -z "${2:-}" ] && { logerr "${1} requires an argument"; exit 2; }
+			shift; PORT="${1}"; SSH_ARGS="${SSH_ARGS} -p ${PORT}"; shift ;;
+		-i | --identity)
+			[ -z "${2:-}" ] && { logerr "${1} requires an argument"; exit 2; }
+			shift; KEY="${1}"; SSH_ARGS="${SSH_ARGS} -i ${KEY}"; shift ;;
+		--) shift; break ;;
+		-*) logerr "Unknown option ${1}, see -h for help."; exit 2 ;;
+		*)  break ;;
+	esac
+done
+
+# ---------------------------------------------------------------------------
+# Validate
+# ---------------------------------------------------------------------------
+if [ "${#}" -lt 1 ]; then
+	logerr "<dest> is required. See -h for help."
+	exit 1
+fi
+DEST="${1}"
+
+if [ -z "${KEEP}" ]; then
+	logerr "-k/--keep is required. See -h for help."
+	exit 1
+fi
+if ! echo "${KEEP}" | grep -Eq '^[0-9]+$' || [ "${KEEP}" -lt 1 ]; then
+	logerr "-k/--keep must be an integer >= 1 (got: ${KEEP})."
+	exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Build the remote/local prune script body
+# ---------------------------------------------------------------------------
+# Runs on the machine that holds the backups. Lists snapshot dirs, sorts newest
+# first (lexical sort == chronological for this name format), then removes
+# everything past the first KEEP.
+if [ -n "${FORCE}" ]; then
+	ACTION='rm -rf -- "$d"'
+	MODE="DELETING"
+else
+	ACTION='true'   # dry-run: report only
+	MODE="DRY-RUN (no deletions; pass -f to apply)"
+fi
+
+# Build the shell body that runs on the machine holding the backups.
+# $1 = path to the backup root, already single-quote escaped for that shell.
+# Lists snapshot dirs, sorts newest-first (lexical == chronological for this
+# name format), then removes everything past the first KEEP.
+build_body() {
+	cat <<EOF
+set -eu
+cd $1 || exit 2
+total=\$( find . -maxdepth 1 -type d -name '${SNAPSHOT_GLOB}' | wc -l )
+echo "snapshots found: \$total ; keeping newest: ${KEEP}"
+find . -maxdepth 1 -type d -name '${SNAPSHOT_GLOB}' \\
+	| sort -r \\
+	| tail -n +$((KEEP + 1)) \\
+	| while IFS= read -r d; do
+		echo "  remove: \${d#./}"
+		${ACTION}
+	done
+EOF
+}
+
+logmsg "Mode: ${MODE}"
+logmsg "Destination: ${DEST}"
+
+if is_remote "${DEST}"; then
+	ssh_part="$( echo "${DEST}" | awk -F':' '{print $1}' )"
+	dir_part="$( echo "${DEST}" | awk -F':' '{print $2}' )"
+	body="$( build_body "$( escape_path "${dir_part}" )" )"
+	logmsg "Running prune over SSH on ${ssh_part}"
+	# shellcheck disable=SC2086
+	printf '%s\n' "${body}" | ssh ${SSH_ARGS} "${ssh_part}" 'sh -s'
+else
+	body="$( build_body "$( escape_path "${DEST}" )" )"
+	logmsg "Running prune locally"
+	sh -c "${body}"
+fi
+
+if [ -z "${FORCE}" ]; then
+	echo "${MY_NAME}: dry-run complete. Re-run with -f to actually delete."
+fi

@@ -194,6 +194,45 @@ As decribed above this project is [KISS](https://en.wikipedia.org/wiki/KISS_prin
 
 Retention is a delicate topic as you want to be sure that data is removed as intended. For this there are already well-established tools that do an excellent job and have proven themselves over time: [tmpreaper](http://manpages.ubuntu.com/manpages/precise/man8/tmpreaper.8.html) and [tmpwatch](https://linux.die.net/man/8/tmpwatch).
 
+### Prune script
+
+If you prefer a count-based policy ("keep the newest N snapshots") that understands the timemachine layout, this project ships a small companion script: `timemachine-prune`. It only ever considers directories that match timemachine's snapshot naming format (`YYYY-MM-DD__HH-MM-SS`), so it will never touch `current` or any unrelated files. It works on local destinations as well as remote ones over SSH, mirroring `timemachine`'s destination syntax.
+
+Because snapshots are hardlinked, deleting an old snapshot only frees the disk blocks of files unique to it; files still shared with surviving snapshots are kept alive by their remaining hardlinks.
+
+**Safe by default:** without `-f`/`--force` the script performs a **dry-run** and only prints what it would delete. Re-run with `-f` to actually remove the old snapshots.
+
+```bash
+# Dry-run: show which snapshots would be removed, keeping the newest 30 (local)
+$ timemachine-prune -k 30 /my/backup/folder
+
+# Same, but actually delete
+$ timemachine-prune -k 30 -f /my/backup/folder
+
+# Remote NAS over SSH (dry-run), keep newest 30
+$ timemachine-prune -k 30 nas:/volume1/backups/home
+
+# Remote NAS, actually delete, on a non-standard SSH port and a specific key
+$ timemachine-prune -k 30 -f -p 1337 -i ~/.ssh/id_backup nas:/volume1/backups/home
+```
+
+Available options:
+
+| Option | Description |
+|--------|-------------|
+| `-k`, `--keep <n>`  | Number of newest snapshots to keep (required, must be `>= 1`). |
+| `-f`, `--force`     | Actually delete. Without it, runs a **dry-run** only. |
+| `-p`, `--port <n>`  | Alternative SSH port for remote destinations. |
+| `-i`, `--identity`  | Path to the SSH key. |
+| `-v`, `--verbose`   | Be verbose. |
+| `-h`, `--help`      | Show the help screen. |
+
+It can be combined with [cron](#use-with-cron) to keep retention automatic, for example pruning right after a nightly backup:
+
+```bash
+0 3 * * * /usr/local/bin/timemachine-prune -k 30 -f /backup
+```
+
 
 ## :lock: Reliability
 
